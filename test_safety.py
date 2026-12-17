@@ -13,6 +13,8 @@ Run: python3 test_safety.py
 import os
 import sys
 import asyncio
+import json
+from unittest.mock import patch
 
 # Token must be present for the module to import cleanly under some setups.
 os.environ.setdefault("YD_OAUTH_TOKEN", "test-token")
@@ -321,6 +323,141 @@ try:
     check("keywords get requests all autotargeting brand options",
           autotargeting_get_params["AutotargetingSettingsBrandOptionsFieldNames"] ==
           ["WithoutBrands", "WithAdvertiserBrand", "WithCompetitorsBrand"])
+
+    import base64
+    import tempfile
+    png = b"\x89PNG\r\n\x1a\n" + os.urandom(64)
+    with tempfile.TemporaryDirectory() as tmp:
+        png_path = os.path.join(tmp, "banner.png")
+        txt_path = os.path.join(tmp, "secrets.txt")
+        big_path = os.path.join(tmp, "big.png")
+        with open(png_path, "wb") as f:
+            f.write(png)
+        with open(txt_path, "wb") as f:
+            f.write(b"not an image")
+        with open(big_path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\0" * server._IMAGE_MAX_BYTES)
+
+        asyncio.run(server._handle_ad_images_add(None, {"images": [
+            {"name": "from-file", "file_path": png_path},
+            {"name": "from-b64", "image_data": "QUJD"},
+        ]}))
+        sent = captured_api_calls[-1][2]["AdImages"]
+        check("ad images add encodes file_path as base64",
+              sent[0] == {"ImageData": base64.b64encode(png).decode(), "Name": "from-file"})
+        check("ad images add still passes image_data through",
+              sent[1] == {"ImageData": "QUJD", "Name": "from-b64"})
+
+        def add_error(image):
+            calls_before = len(captured_api_calls)
+            try:
+                asyncio.run(server._handle_ad_images_add(None, {"images": [image]}))
+            except ValueError:
+                return len(captured_api_calls) == calls_before  # rejected before any API call
+            return False
+
+        check("ad images add rejects a non-image file", add_error({"name": "x", "file_path": txt_path}))
+        check("ad images add rejects a file over 10 MB", add_error({"name": "x", "file_path": big_path}))
+        check("ad images add rejects a missing file", add_error({"name": "x", "file_path": os.path.join(tmp, "nope.png")}))
+        check("ad images add rejects a directory", add_error({"name": "x", "file_path": tmp}))
+        check("ad images add rejects file_path together with image_data",
+              add_error({"name": "x", "file_path": png_path, "image_data": "QUJD"}))
+        check("ad images add rejects url together with file_path",
+              add_error({"name": "x", "file_path": png_path, "url": "https://93.184.216.34/a.png"}))
+        check("ad images add rejects an image without file_path, url or image_data", add_error({"name": "x"}))
+
+    import httpx
+    requested = []
+    real_client = httpx.AsyncClient
+
+    def download_client(**kwargs):
+        assert kwargs == {"trust_env": False}
+        return real_client(transport=httpx.MockTransport(fake_web), **kwargs)
+
+    def fake_web(request):
+        requested.append(request)
+        path = request.url.path
+        if path == "/a.png":
+            return httpx.Response(200, stream=httpx.ByteStream(png))
+        if path == "/redirect":
+            return httpx.Response(302, headers={"location": "/a.png"})
+        if path == "/to-private":
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/latest"})
+        if path == "/loop":
+            return httpx.Response(302, headers={"location": "/loop"})
+        if path == "/page":
+            return httpx.Response(200, stream=httpx.ByteStream(b"<html>not an image</html>"))
+        if path == "/big":
+            return httpx.Response(200, stream=httpx.ByteStream(b"\x89PNG\r\n\x1a\n" + b"\0" * server._IMAGE_MAX_BYTES))
+        return httpx.Response(404)
+
+    async def add_by_url(url):
+        with patch.object(server.httpx, "AsyncClient", download_client):
+            return await server._handle_ad_images_add(None, {"images": [{"name": "u", "url": url}]})
+
+    def url_rejected(url, expect_no_request=False):
+        requested.clear()
+        calls_before = len(captured_api_calls)
+        try:
+            asyncio.run(add_by_url(url))
+        except ValueError:
+            return len(captured_api_calls) == calls_before and (not expect_no_request or not requested)
+        return False
+
+    asyncio.run(add_by_url("https://93.184.216.34/a.png"))
+    check("ad images add downloads url and sends base64",
+          captured_api_calls[-1][2]["AdImages"] == [{"ImageData": base64.b64encode(png).decode(), "Name": "u"}])
+    async def fake_dns(loop, host, *args, **kwargs):
+        check("image URL resolves the original hostname", host == "images.example")
+        return [(0, 0, 0, "", ("93.184.216.34", 0))]
+
+    with patch.object(asyncio.BaseEventLoop, "getaddrinfo", fake_dns):
+        asyncio.run(add_by_url("https://images.example:8443/a.png"))
+    pinned = requested[-1]
+    check("image URL uses the checked IP with original Host and TLS hostname",
+          pinned.url.host == "93.184.216.34" and
+          pinned.headers["host"] == "images.example:8443" and
+          pinned.extensions["sni_hostname"] == "images.example")
+    asyncio.run(add_by_url("http://93.184.216.34/redirect"))
+    check("ad images add follows a redirect to a public host",
+          captured_api_calls[-1][2]["AdImages"][0]["ImageData"] == base64.b64encode(png).decode())
+    for bad in ("http://127.0.0.1/a.png", "http://10.0.0.5/a.png", "http://192.168.1.1/a.png",
+                "http://169.254.169.254/a.png", "http://[::1]/a.png",
+                "http://[::ffff:127.0.0.1]/a.png"):
+        check(f"ad images add refuses {bad} without a request", url_rejected(bad, expect_no_request=True))
+    check("ad images add refuses a redirect to a private address",
+          url_rejected("https://93.184.216.34/to-private") and all("169.254" not in str(r.url) for r in requested))
+    check("ad images add refuses a redirect loop", url_rejected("https://93.184.216.34/loop"))
+    check("ad images add refuses file:// url", url_rejected("file:///etc/passwd", expect_no_request=True))
+    check("ad images add refuses ftp:// url", url_rejected("ftp://93.184.216.34/a.png", expect_no_request=True))
+    check("ad images add refuses a non-image download", url_rejected("https://93.184.216.34/page"))
+    check("ad images add refuses a download over 10 MB", url_rejected("https://93.184.216.34/big"))
+    check("ad images add refuses HTTP 404", url_rejected("https://93.184.216.34/missing.png"))
+    image_args = {"images": [{"name": "u", "url": "https://images.example/a.png"}]}
+    with patch.object(server, "_dispatch") as dispatch:
+        with patch.object(server, "READONLY", True):
+            denied = asyncio.run(server.call_tool("yd_ad_images_add", {**image_args, "confirm": True}))
+        with patch.object(server, "READONLY", False):
+            preview = asyncio.run(server.call_tool("yd_ad_images_add", image_args))
+            base64_preview = asyncio.run(server.call_tool("yd_ad_images_add", {
+                "images": [{"name": "u", "image_data": "QUJD"}],
+            }))
+        check("image download remains behind read-only and confirm gates",
+              json.loads(denied[0].text)["denied"] and
+              json.loads(preview[0].text)["confirm_required"] and not dispatch.called)
+        check("image confirmation preview omits the base64 payload", "QUJD" not in base64_preview[0].text)
+
+    mixed = server.annotate_partial({"result": {"AddResults": [
+        {"AdImageHash": "test-hash"}, {"Errors": [{"Code": 1}]},
+    ]}})
+    with patch.object(server, "_api", return_value=mixed):
+        added = asyncio.run(server._handle_ad_images_add(None, {
+            "images": [{"name": "u", "image_data": "QUJD"}],
+        }))
+    decoded = json.loads(added[0].text)
+    check("image upload preserves per-item results and partial errors",
+          decoded["AddResults"] == mixed["result"]["AddResults"] and
+          decoded["_partial_success"]["ok"] is False)
 finally:
     server._api = original_api
     server._api501 = original_api501
